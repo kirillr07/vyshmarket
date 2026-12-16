@@ -1,6 +1,7 @@
 using Microsoft.EntityFrameworkCore;
 using VyshMarket.OrdersService.Data;
 using VyshMarket.OrdersService.Endpoints;
+using VyshMarket.OrdersService.Workers;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -12,6 +13,9 @@ var connectionString = builder.Configuration.GetConnectionString("OrdersDb")
 
 builder.Services.AddDbContext<OrdersDbContext>(options =>
     options.UseNpgsql(connectionString));
+
+builder.Services.AddHostedService<OutboxPublisherWorker>();
+builder.Services.AddHostedService<PaymentResultConsumerWorker>();
 
 var app = builder.Build();
 
