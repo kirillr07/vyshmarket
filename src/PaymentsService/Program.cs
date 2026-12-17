@@ -20,11 +20,7 @@ builder.Services.AddHostedService<OutboxPublisherWorker>();
 
 var app = builder.Build();
 
-using (var scope = app.Services.CreateScope())
-{
-    var db = scope.ServiceProvider.GetRequiredService<PaymentsDbContext>();
-    await db.Database.EnsureCreatedAsync();
-}
+await EnsureDatabaseCreatedAsync(app.Services);
 
 if (app.Environment.IsDevelopment())
 {
@@ -35,3 +31,22 @@ if (app.Environment.IsDevelopment())
 app.MapAccountsEndpoints();
 
 app.Run();
+
+static async Task EnsureDatabaseCreatedAsync(IServiceProvider services)
+{
+    const int maxAttempts = 5;
+    for (var attempt = 1; attempt <= maxAttempts; attempt++)
+    {
+        try
+        {
+            using var scope = services.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<PaymentsDbContext>();
+            await db.Database.EnsureCreatedAsync();
+            return;
+        }
+        catch when (attempt < maxAttempts)
+        {
+            await Task.Delay(TimeSpan.FromSeconds(2));
+        }
+    }
+}
