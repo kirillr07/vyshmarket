@@ -1,14 +1,29 @@
 # VyshMarket
 
-Проект из двух микросервисов (OrdersService и PaymentsService), API Gateway и асинхронной обработки оплаты через Kafka.
+![.NET](https://img.shields.io/badge/.NET-9.0-512BD4?style=flat-square&logo=dotnet)
+![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-4169E1?style=flat-square&logo=postgresql&logoColor=white)
+![Apache Kafka](https://img.shields.io/badge/Apache%20Kafka-3.9-231F20?style=flat-square&logo=apachekafka)
+![Docker Compose](https://img.shields.io/badge/Docker%20Compose-ready-2496ED?style=flat-square&logo=docker&logoColor=white)
 
-## Состав системы
+Микросервисная backend-система для обработки заказов и платежей с асинхронным взаимодействием через Apache Kafka, изоляцией данных по принципу Database-per-Service и гарантией доставки и списания средств на базе паттернов **Transactional Outbox** и **Transactional Inbox**.
 
-- `VyshMarket.ApiGateway` (порт `5246`) - единая точка входа на базе YARP, только маршрутизация запросов в нужный сервис.
-- `VyshMarket.OrdersService` (порт `5265`) - создание заказов, просмотр списка заказов и статуса отдельного заказа. Своя БД PostgreSQL (`orders_db`, порт `5432`).
-- `VyshMarket.PaymentsService` (порт `5178`) - создание счета (не более одного на пользователя), пополнение счета и просмотр баланса. Своя БД PostgreSQL (`payments_db`, порт `5433`).
-- `VyshMarket.Contracts` - общие события для Kafka (`OrderPaymentRequestedEvent`, `OrderPaymentResultEvent`) и константы имен топиков.
-- `Kafka` (порт `9092`, также был добавлен веб-интерфейс `Kafka UI` на порту `8085` для того чтобы удобнее было смотреть внутренности самой Kafka) - брокер сообщений с топиками `payment-requests` и `payment-results`.
+## Ключевые особенности
+
+- **Единая точка входа (`ApiGateway`)** на базе YARP, выполняющая только маршрутизацию запросов к внутренним сервисам.
+- **Изоляция данных:** у `OrdersService` и `PaymentsService` собственные базы данных PostgreSQL, прямое синхронное взаимодействие между сервисами отсутствует.
+- **Transactional Outbox и Inbox:** исключают потерю событий между БД и брокером при сбоях, обеспечивая доставку `at-least-once` и обработку с семантикой `effectively exactly once`.
+- **Защита баланса от гонок (Concurrency-safe):** списание и пополнение выполняются атомарными SQL-обновлениями с проверкой остатка и ограничением на уровне БД (`Balance >= 0`).
+- **Готовый запуск в один клик:** вся инфраструктура и сервисы поднимаются через `docker compose`.
+
+## Стек технологий
+
+| Категория | Технологии |
+| :--- | :--- |
+| Платформа и API | .NET 9, ASP.NET Core Minimal APIs, YARP (`Yarp.ReverseProxy`) |
+| Базы данных и ORM | PostgreSQL 16, Entity Framework Core (`Npgsql`) |
+| Брокер сообщений | Apache Kafka (KRaft), `Confluent.Kafka` |
+| Документация API | Swagger (`Swashbuckle.AspNetCore`), Postman Collection v2.1 |
+| Контейнеризация | Docker, Docker Compose, Kafka UI |
 
 ## Архитектура
 
@@ -29,62 +44,68 @@ flowchart LR
     Kafka -->|"Обновление статуса: payment-results"| Orders
 ```
 
-## Запуск
+### Структура решения
 
-Поднять всю систему в Docker:
+| Проект | Назначение |
+| :--- | :--- |
+| `src/ApiGateway` | Reverse proxy на YARP, маршрутизирует `/api/orders/*` и `/api/accounts/*` |
+| `src/OrdersService` | Управление заказами, публикация задач на оплату (Outbox) и обновление статусов |
+| `src/PaymentsService` | Управление счетами, идемпотентный прием платежей (Inbox) и публикация результатов (Outbox) |
+| `src/Contracts` | Общие контракты событий (`OrderPaymentRequestedEvent`, `OrderPaymentResultEvent`) и имена топиков |
+
+## Надежность и жизненный цикл оплаты
+
+Все операции со счетами и чтение заказов выполняются синхронно. Создание заказа инициирует асинхронный процесс автооплаты:
+
+1. **Создание заказа (`OrdersService`):** в одной транзакции БД сохраняется заказ со статусом `NEW` в таблицу `orders` и событие оплаты в `outbox_messages`. Клиент сразу получает ответ, не дожидаясь списания средств.
+2. **Публикация задачи (`OutboxPublisherWorker`):** фоновый воркер вычитывает неотправленные записи из `outbox_messages`, отправляет в Kafka (`payment-requests`, `Acks = All`, `EnableIdempotence = true`) и фиксирует `ProcessedAt` после подтверждения брокера.
+3. **Прием и дедупликация (`PaymentRequestConsumerWorker`):** читает `payment-requests` с отключенным автокоммитом (`EnableAutoCommit = false`), сохраняет задачу в `inbox_messages` и коммитит offset только после записи в PostgreSQL. Уникальные ключи по `MessageId` и `OrderId` отсекают любые дубли на уровне БД.
+4. **Списание средств (`InboxProcessorWorker`):** в одной транзакции выполняет атомарный SQL-запрос с проверкой `Balance >= Amount`, отмечает запись в `inbox_messages` обработанной и кладет итог (`IsSuccess = true/false`) в свой `outbox_messages`.
+5. **Финализация заказа (`PaymentResultConsumerWorker`):** `PaymentsService` публикует результат в `payment-results`, а `OrdersService` идемпотентно переводит заказ из `NEW` в `FINISHED` или `CANCELLED`, после чего коммитит offset.
+
+## API
+
+Все запросы принимаются через API Gateway (`http://localhost:5246`):
+
+| Сервис | Метод и путь | Описание |
+| :--- | :--- | :--- |
+| Payments | `POST /api/accounts` | Создать счет по `userId` (не более одного счета на пользователя) |
+| Payments | `POST /api/accounts/{userId}/top-up` | Атомарно пополнить баланс счета |
+| Payments | `GET /api/accounts/{userId}` | Получить текущий баланс счета |
+| Orders | `POST /api/orders` | Создать заказ (`NEW`) и запустить асинхронную оплату |
+| Orders | `GET /api/orders?userId={userId}` | Получить список заказов (опционально с фильтром по пользователю) |
+| Orders | `GET /api/orders/{orderId}` | Проверить текущий статус заказа (`NEW`, `FINISHED`, `CANCELLED`) |
+
+## Быстрый старт
+
+### Требования
+
+- Docker и Docker Compose
+
+### Запуск
 
 ```bash
+git clone <url-репозитория>
+cd VyshMarket
 docker compose up -d --build
 ```
 
-После запуска:
-- API Gateway: `http://localhost:5246`
-- Swagger OrdersService: `http://localhost:5265/swagger`
-- Swagger PaymentsService: `http://localhost:5178/swagger`
-- Kafka UI: `http://localhost:8085`
+После запуска доступны следующие сервисы:
 
-Для проверки всех эндпоинтов в корне лежит Postman-коллекция `VyshMarket.postman_collection.json` (настроена на порт `5246`).
+| Сервис | Адрес |
+| :--- | :--- |
+| API Gateway | `http://localhost:5246` |
+| Swagger UI (OrdersService) | `http://localhost:5265/swagger` |
+| Swagger UI (PaymentsService) | `http://localhost:5178/swagger` |
+| Kafka UI | `http://localhost:8085` |
 
-## Сценарий взаимодействия
+Для быстрого тестирования всех сценариев (включая негативные кейсы) в корне репозитория находится коллекция `VyshMarket.postman_collection.json`.
 
-Все операции со счетами и просмотр заказов работают синхронно через HTTP. Асинхронно запускается только оплата при создании заказа:
-
-1. Клиент отправляет `POST /api/orders` на API Gateway. Запрос уходит в `OrdersService`.
-2. `OrdersService` в одной транзакции сохраняет заказ со статусом `NEW` в таблицу `orders` и задачу на оплату в `outbox_messages`, после чего сразу отвечает клиенту.
-3. Фоновый воркер `OutboxPublisherWorker` в `OrdersService` вычитывает неотправленные задачи из `outbox_messages`, отправляет событие в топик `payment-requests` и помечает запись обработанной.
-4. `PaymentRequestConsumerWorker` в `PaymentsService` читает сообщение из `payment-requests`, сохраняет его в `inbox_messages` и только после этого подтверждает offset в Kafka.
-5. `InboxProcessorWorker` в `PaymentsService` берет задачу из `inbox_messages` и в одной транзакции пытается списать сумму со счета:
-   - если счет есть и денег достаточно, баланс уменьшается, формируется событие с `IsSuccess = true`;
-   - если счета нет или средств не хватает, формируется событие с `IsSuccess = false`.
-   Результат пишется в `outbox_messages` сервиса платежей, а запись в `inbox_messages` помечается обработанной.
-6. `OutboxPublisherWorker` в `PaymentsService` отправляет результат в топик `payment-results`.
-7. `PaymentResultConsumerWorker` в `OrdersService` читает результат из `payment-results`, переводит заказ из `NEW` в `FINISHED` или `CANCELLED` и затем подтверждает offset в Kafka.
-
-## Паттерны отказоустойчивости
-
-### Transactional Outbox (OrdersService и PaymentsService)
-
-Нельзя сделать общую транзакцию между PostgreSQL и Kafka. Если сначала сохранить заказ в БД, а потом отдельно отправить сообщение в брокер, падение сервиса между этими двумя шагами приведет к потере события (заказ навсегда останется в `NEW`).
-
-Поэтому бизнес-данные и исходящее событие сохраняются вместе в одной локальной транзакции БД (в таблицу `outbox_messages`). Отдельный фоновый воркер отправляет сообщения в Kafka с `Acks = All` и `EnableIdempotence = true`, а отметку `ProcessedAt` ставит только после подтверждения от брокера.
-
-### Transactional Inbox (PaymentsService)
-
-Чтобы не потерять задачу на оплату при сбое потребителя, в Kafka отключен автокоммит (`EnableAutoCommit = false`). Consumer сначала записывает сообщение в таблицу `inbox_messages`, и только после успешного сохранения в PostgreSQL вызывает `Commit` для offset. Это дает гарантию доставки at-least-once: если сервис упадет до записи в БД, Kafka отдаст сообщение повторно.
-
-### Семантика effectively exactly once и защита от гонок
-
-Повторная доставка сообщения возможна как при сбое до коммита offset, так и при повторной отправке из Outbox. Чтобы деньги не списались дважды и баланс не сломался при параллельной нагрузке:
-
-- **Дедупликация в Inbox:** в таблице `inbox_messages` первичный ключ стоит на `MessageId`, а также задан уникальный индекс по `OrderId`. При получении дубля PostgreSQL возвращает ошибку уникальности, consumer просто игнорирует дубликат и сдвигает offset.
-- **Атомарное обновление баланса:** списание делается одним SQL-запросом с проверкой условия `Balance >= Amount` (через `ExecuteUpdateAsync`), а пополнение - запросом `Balance = Balance + Amount`. Дополнительно в БД стоит ограничение `Balance >= 0`. Благодаря этому параллельные запросы к одному счету не перезатирают друг друга и не уводят счет в минус.
-- **Идемпотентное обновление заказа:** в `OrdersService` статус обновляется условием `WHERE Id = @orderId AND Status = 'NEW'`, поэтому повторное событие о результате оплаты ничего не изменит.
-
-## Проверка через curl
-
-Создать счет и пополнить его:
+<details>
+<summary>Пример проверки сценария через curl</summary>
 
 ```bash
+# 1. Создать счет и пополнить на 1000
 curl -X POST http://localhost:5246/api/accounts \
   -H "Content-Type: application/json" \
   -d '{"userId":"user-1"}'
@@ -92,15 +113,15 @@ curl -X POST http://localhost:5246/api/accounts \
 curl -X POST http://localhost:5246/api/accounts/user-1/top-up \
   -H "Content-Type: application/json" \
   -d '{"amount":1000}'
-```
 
-Создать заказ и через 1-2 секунды проверить его статус и баланс:
-
-```bash
+# 2. Создать заказ на 300 (асинхронно спишется через Kafka)
 curl -X POST http://localhost:5246/api/orders \
   -H "Content-Type: application/json" \
   -d '{"userId":"user-1","amount":300,"description":"Товар"}'
 
+# 3. Через 1-2 секунды проверить статус заказа (FINISHED) и остаток (700)
 curl "http://localhost:5246/api/orders?userId=user-1"
 curl http://localhost:5246/api/accounts/user-1
 ```
+
+</details>
