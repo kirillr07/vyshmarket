@@ -27,22 +27,11 @@
 
 ## Архитектура
 
-```mermaid
-flowchart LR
-    Client["Клиент"] -->|"HTTP :5246"| Gateway["API Gateway (YARP)"]
-
-    Gateway -->|"/api/orders/*"| Orders["OrdersService (:5265)"]
-    Gateway -->|"/api/accounts/*"| Payments["PaymentsService (:5178)"]
-
-    Orders <-->|"orders, outbox_messages"| OrdersDb[("PostgreSQL orders_db")]
-    Payments <-->|"accounts, inbox_messages, outbox_messages"| PaymentsDb[("PostgreSQL payments_db")]
-
-    Orders -->|"Outbox: payment-requests"| Kafka["Kafka (:9092)"]
-    Kafka -->|"Inbox: payment-requests"| Payments
-
-    Payments -->|"Outbox: payment-results"| Kafka
-    Kafka -->|"Обновление статуса: payment-results"| Orders
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./docs/architecture-dark.jpeg">
+  <source media="(prefers-color-scheme: light)" srcset="./docs/architecture-light.jpeg">
+  <img alt="VyshMarket Architecture" src="./docs/architecture-dark.jpeg">
+</picture>
 
 ### Структура решения
 
